@@ -22,10 +22,10 @@
     });
   }
 
-  function drawPhoto(canvas) {
+  function drawPhoto(canvas, preserveAlpha=false) {
     const r=cropRect(state.image.width,state.image.height,state.zoom,state.x,state.y);
     const c=canvas.getContext('2d',{willReadFrequently:true});
-    c.fillStyle='#fff';c.fillRect(0,0,canvas.width,canvas.height);
+    c.clearRect(0,0,canvas.width,canvas.height);
     c.imageSmoothingEnabled=true;c.imageSmoothingQuality='high';
     c.drawImage(state.image,r.x,r.y,r.width,r.height,0,0,canvas.width,canvas.height);
     const pixels=c.getImageData(0,0,canvas.width,canvas.height);
@@ -34,7 +34,12 @@
       for(let p=0;p<d.length;p+=4){d[p]=table[d[p]];d[p+1]=table[d[p+1]];d[p+2]=table[d[p+2]];}
       c.putImageData(pixels,0,0);
     }
-    return pixels;
+    if(preserveAlpha)return pixels;
+    // Preview the transparent photo against the white printing surface.
+    c.globalCompositeOperation='destination-over';
+    c.fillStyle='#fff';c.fillRect(0,0,canvas.width,canvas.height);
+    c.globalCompositeOperation='source-over';
+    return c.getImageData(0,0,canvas.width,canvas.height);
   }
 
   // Separable sliding box filter; three passes approximate a Gaussian blur.
@@ -151,14 +156,34 @@
   function reset(){
     state.zoom=state.contrast=1;state.x=state.y=.5;ui.zoom.value=ui.contrast.value='100';render();
   }
+  async function decodePhoto(file){
+    // Native decoder handles JPEG orientation and common static/animated inputs.
+    try{return await createImageBitmap(file,{imageOrientation:'from-image'});}catch{}
+    // Some browsers decode formats through <img> but not ImageBitmap.
+    const url=URL.createObjectURL(file);
+    try{
+      const img=new Image();
+      await new Promise((resolve,reject)=>{img.onload=resolve;img.onerror=reject;img.src=url;});
+      if(img.naturalWidth*img.naturalHeight>60000000)throw new RangeError('Image exceeds 60 MP');
+      const frame=document.createElement('canvas');
+      frame.width=img.naturalWidth;frame.height=img.naturalHeight;
+      frame.getContext('2d').drawImage(img,0,0);return frame;
+    }finally{URL.revokeObjectURL(url);}
+  }
+
   async function load(file){
     if(!file)return;showError();
-    if(!/\.(jpe?g|png|webp)$/i.test(file.name)){showError('Please select a JPG, PNG or WebP photo.');return;}
     const loadId=++state.loadId;let bitmap;
-    try{bitmap=await createImageBitmap(file,{imageOrientation:'from-image'});}catch{if(loadId===state.loadId)showError('This photo could not be opened. Try another file.');return;}
-    if(loadId!==state.loadId){bitmap.close();return;}
-    if(bitmap.width*bitmap.height>60000000){bitmap.close();showError('This photo exceeds 60 megapixels. Please use a smaller file.');return;}
-    if(state.image)state.image.close();state.image=bitmap;state.fileName=file.name;
+    const supportedExtension=/\.(jpe?g|png|webp|avif|bmp|gif|heic|heif|tiff?)$/i;
+    const supportedMime=/^image\/(jpeg|png|webp|avif|bmp|x-ms-bmp|gif|heic|heif|tiff)$/i;
+    if(!supportedExtension.test(file.name)&&!supportedMime.test(file.type)){showError('Please select a photo such as JPG, JPEG, PNG or WebP.');return;}
+    try{bitmap=await decodePhoto(file);}catch(e){
+      if(loadId===state.loadId)showError(e instanceof RangeError?'This photo exceeds 60 megapixels. Please use a smaller file.':'This browser could not read the photo. Try exporting it as JPG or PNG.');
+      return;
+    }
+    if(loadId!==state.loadId){bitmap.close?.();return;}
+    if(bitmap.width*bitmap.height>60000000){bitmap.close?.();showError('This photo exceeds 60 megapixels. Please use a smaller file.');return;}
+    state.image?.close?.();state.image=bitmap;state.fileName=file.name;
     ui.crop.hidden=false;ui['empty-upload'].hidden=true;ui['preview-empty'].hidden=true;
     for(const key of ['zoom','contrast','pet-name','reset','download'])ui[key].disabled=false;
     ui.source.textContent=file.name+' · '+bitmap.width+' × '+bitmap.height+' px';
@@ -202,10 +227,10 @@
     // Keep the filename compatible with the existing production workflow.
     if(!/^[A-Za-z0-9][A-Za-z0-9 .'-]{0,31}$/.test(input)||/[. ]$/.test(input)){showError('Use up to 32 characters: English letters, numbers, spaces, periods, apostrophes or hyphens.');ui['pet-name'].focus();return;}
     const canvas=document.createElement('canvas');canvas.width=W*EXPORT_SCALE;canvas.height=H*EXPORT_SCALE;
-    drawPhoto(canvas);
+    drawPhoto(canvas,true);
     canvas.toBlob(blob=>{
-      if(!blob){showError('Could not export the photo. Please try again.');return;}
-      const href=URL.createObjectURL(blob),a=document.createElement('a');a.href=href;a.download=input+'.jpg';a.click();setTimeout(()=>URL.revokeObjectURL(href),3000);
-    },'image/jpeg',.96);
+      if(!blob||blob.type!=='image/png'){showError('Could not export the PNG photo. Please try again.');return;}
+      const href=URL.createObjectURL(blob),a=document.createElement('a');a.href=href;a.download=input+'.png';a.click();setTimeout(()=>URL.revokeObjectURL(href),3000);
+    },'image/png');
   });
 })();
