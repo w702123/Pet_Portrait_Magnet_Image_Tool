@@ -8,9 +8,17 @@
 
   function cropRect(iw, ih, zoom, x, y) {
     const aspect = W/H;
-    const width = Math.min(iw,ih*aspect)/zoom;
-    const height = width/aspect;
-    return {x:(iw-width)*clamp(x),y:(ih-height)*clamp(y),width,height};
+    // Compute the limiting dimension directly. At Fit, a multiply/divide
+    // round trip can otherwise exceed an image edge by a floating-point ulp.
+    let width, height;
+    if(iw/ih>=aspect){
+      height=ih/zoom;
+      width=Math.min(iw,height*aspect);
+    }else{
+      width=iw/zoom;
+      height=Math.min(ih,width/aspect);
+    }
+    return {x:Math.max(0,iw-width)*clamp(x),y:Math.max(0,ih-height)*clamp(y),width,height};
   }
 
   // Symmetric contrast curve, preserving black and white endpoints, so it
