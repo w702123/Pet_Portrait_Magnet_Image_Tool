@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-  const W = 920, H = 960, MM = 20, EXPORT_SCALE = 2;
+  const W = 1361, H = W, MM = W / 68, EXPORT_SIZE = 2720;
   const byId = id => document.getElementById(id);
   const ui = typeof document === 'undefined' ? {} : Object.fromEntries(['file','upload','empty-upload','drop-zone','crop','preview','preview-empty','name-preview','pet-name','zoom','zoom-value','contrast','contrast-value','source','quality','error','reset','download'].map(k=>[k,byId(k)]));
   const state = { image:null, zoom:1, contrast:1, x:.5, y:.5, fileName:'', loadId:0 };
@@ -58,7 +58,7 @@
     const m=Math.round((12*sigma*sigma-n*lo*lo-4*n*lo-3*n)/(-4*lo-4));
     let a=src;
     for(let pass=0;pass<n;pass++){
-      const radius=((pass<m?lo:hi)-1)/2;
+      const radius=(((pass<m?lo:hi)-1)/2);
       if(!radius)continue;
       const b=new Float32Array(a.length), c=new Float32Array(a.length), count=radius*2+1;
       for(let y=0;y<h;y++){
@@ -76,81 +76,156 @@
     return a;
   }
 
+  // V16 general photo pipeline. The 68 mm grid includes both endpoints.
   function toneField(pixels,w,h) {
-    // Approximate generate.py + paths.py with equivalent production settings.
     const gray=new Float32Array(w*h), d=pixels.data;
-    for(let i=0,p=0;i<gray.length;i++,p+=4)gray[i]=(0.299*d[p]+0.587*d[p+1]+0.114*d[p+2])/255;
-    const soft=blur(gray,w,h,1.2), hist=new Uint32Array(256);
-    for(const v of soft)hist[Math.round(clamp(v)*255)]++;
-    function percentile(q){let count=0;for(let i=0;i<256;i++){count+=hist[i];if(count>=q*soft.length)return i/255;}return 1;}
-    const low=percentile(.01),high=percentile(.99),span=high-low;
-    const dark=new Float32Array(soft.length);
-    for(let i=0;i<dark.length;i++){
-      let g=soft[i];if(span>.22)g=clamp((g-low)/span)*.88+.06;
-      dark[i]=Math.pow(1-clamp((g-.5)*1.15+.5),1.1);
+    for(let i=0,p=0;i<gray.length;i++,p+=4)
+      gray[i]=Math.round(.299*d[p]+.587*d[p+1]+.114*d[p+2]);
+    const soft=blur(gray,w,h,4), hist=new Uint32Array(256);
+    for(const value of soft)hist[Math.round(value)]++;
+    function percentile(q){
+      let count=0;
+      for(let i=0;i<256;i++)if((count+=hist[i])>q*(gray.length-1))return i;
+      return 255;
     }
-    const small=blur(dark,w,h,3),large=blur(dark,w,h,13);
-    for(let i=0;i<dark.length;i++){
-      const t=clamp(dark[i]+.55*(dark[i]-small[i])+.22*(dark[i]-large[i]));
-      dark[i]=clamp(t+.18*(t-.5)*(1-Math.pow(2*t-1,2)));
+    const low=percentile(.015),high=percentile(.985),span=high-low;
+    if(span<9)return {span};
+    const black=Math.max(0,low-4),white=Math.min(255,high+4);
+    const mid=blur(gray,w,h,20),wide=blur(gray,w,h,64);
+    for(let i=0;i<gray.length;i++){
+      const a=soft[i];
+      const v=clamp((a+.65*(a-mid[i])+.45*(a-wide[i])-black)/(white-black));
+      gray[i]=v*v*(3-2*v);
     }
-    return dark;
+    return {span,tone:gray};
   }
 
-  function renderArcs(canvas, pixels) {
-    const w=canvas.width,h=canvas.height, field=toneField(pixels,w,h), ctx=canvas.getContext('2d');
-    const centerX=-.1*w,centerY=-.1*h,pitch=.68*MM, min=.22*MM, max=.535*MM;
-    function sample(x,y){
-      x=clamp(x,0,w-1);y=clamp(y,0,h-1);
-      const i=Math.floor(x),j=Math.floor(y),u=x-i,v=y-j,i2=Math.min(i+1,w-1),j2=Math.min(j+1,h-1);
-      return (1-v)*((1-u)*field[j*w+i]+u*field[j*w+i2])+v*((1-u)*field[j2*w+i]+u*field[j2*w+i2]);
-    }
-    ctx.fillStyle='#fff';ctx.fillRect(0,0,w,h);ctx.fillStyle='#141414';
-    const limit=Math.hypot(w-centerX,h-centerY);
-    // Variable-width open concentric arcs. Draw a filled strip around each
-    // centerline, clipping to the visible frame as real G-code does.
-    for(let r=.48*MM;r<=limit+pitch;r+=pitch){
-      const count=Math.max(2,Math.ceil(Math.PI/2*r/(.18*MM)));
-      let run=[];
-      const flush=()=>{
-        if(run.length>1){
-          ctx.beginPath();ctx.moveTo(run[0][0],run[0][1]);
-          for(let k=1;k<run.length;k++)ctx.lineTo(run[k][0],run[k][1]);
-          for(let k=run.length-1;k>=0;k--)ctx.lineTo(run[k][2],run[k][3]);
-          ctx.closePath();ctx.fill();
-        }
-        run=[];
-      };
-      for(let j=0;j<=count;j++){
-        const a=Math.PI/2*(j/count), ux=Math.cos(a),uy=Math.sin(a),x=centerX+r*ux,y=centerY+r*uy;
-        const tone=.16*sample(x-2*ux,y-2*uy)+.68*sample(x,y)+.16*sample(x+2*ux,y+2*uy);
-        const half=(min+(max-min)*Math.pow(clamp(tone),1.25))/2;
-        const ox=x+half*ux,oy=y+half*uy,ix=x-half*ux,iy=y-half*uy;
-        if(ix>=.3&&iy>=.3&&ox<=w-.3&&oy<=h-.3){run.push([ox,oy,ix,iy]);}else flush();
+  // Coordinates are relative to the photo, in millimetres.
+  function arcChain(field,w,h) {
+    const pitch=.78, side=67.5, A=72, B=26;
+    const first=Math.hypot(A,B),last=Math.hypot(A+side,B+side);
+    const count=Math.floor((last-first-.55)/pitch)+1;
+    const points=[];
+    for(let j=0;j<count;j++){
+      const r=(first+last-(count-1)*pitch)/2+j*pitch;
+      const lo=Math.max(Math.asin(B/r),Math.acos(Math.min(1,(A+side)/r)));
+      const hi=Math.min(Math.acos(A/r),Math.asin(Math.min(1,(B+side)/r)));
+      const n=Math.ceil((hi-lo)*r/.21),arc=[],raw=[];
+      for(let i=0;i<=n;i++){
+        const t=lo+(hi-lo)*i/n,x=r*Math.cos(t)-A,y=r*Math.sin(t)-B;
+        const index=Math.round((y+.25)*(h-1)/68)*w+Math.round((x+.25)*(w-1)/68);
+        raw.push(.28+.23*(1-field.tone[index]));
+        arc.push([x+.25,y+.25]);
       }
-      flush();
+      for(let i=0;i<=n;i++){
+        const [x,y]=arc[i];
+        let width=raw[i];
+        if(i>0&&i<n&&(width-raw[i-1])*(width-raw[i+1])>0){
+          const local=(raw[i-1]+raw[i+1])/2;
+          width=local+clamp(width-local,-.024,.024);
+        }
+        const edge=Math.min(x,y,68-x,68-y)-.25;
+        arc[i].push(Math.max(width,.345-.065*clamp(edge/.85)));
+      }
+      if(j%2)arc.reverse();
+      if(j)joinTurn(points,arc);
+      points.push(...arc);
+    }
+    return points;
+  }
+
+  function joinTurn(points,arc){
+    const k=Math.min(2,points.length-1,arc.length-1);
+    const a=points[points.length-1-k],b=points[points.length-1],c=arc[0],d=arc[k];
+    const distance=(p,q)=>Math.hypot(p[0]-q[0],p[1]-q[1]);
+    const trim=Math.min(.40,.46*distance(b,c));
+    const toward=(p,q)=>{
+      const t=Math.min(.94,trim/distance(p,q));
+      return [p[0]+t*(q[0]-p[0]),p[1]+t*(q[1]-p[1])];
+    };
+    points.length-=k;
+    function bend(start,center,end,offset){
+      for(let i=0;i<=5;i++){
+        const t=i/5;
+        const xy=[0,1].map(axis=>(1-t)**2*start[axis]+2*t*(1-t)*center[axis]+t*t*end[axis]);
+        points.push([...xy,clamp(a[2]+(d[2]-a[2])*(offset+i)/11,.345,.455)]);
+      }
+    }
+    bend(toward(b,a),b,toward(b,c),0);
+    bend(toward(c,b),c,toward(c,d),6);
+    arc.splice(0,k);
+  }
+
+  function renderArcs(canvas,pixels){
+    const w=canvas.width,h=canvas.height,ctx=canvas.getContext('2d');
+    const field=toneField(pixels,w,h);
+    state.invalid=field.span<9;
+    if(state.invalid){
+      ctx.clearRect(0,0,w,h);
+      ui.quality.textContent='Too little tonal detail. Try a clearer photo or crop closer.';
+      return;
+    }
+    if(field.span<64)
+      ui.quality.textContent+=' · Check detail and lighting around the eyes.';
+    const pts=arcChain(field,w,h);
+    const norm=(a,b)=>{const n=Math.hypot(a,b)||1;return [a/n,b/n];};
+    const dirs=pts.slice(1).map(([x,y],i)=>norm(x-pts[i][0],y-pts[i][1]));
+    const sides=[[],[]];
+    for(let i=0;i<pts.length;i++){
+      const [x,y,width]=pts[i],a=dirs[Math.max(0,i-1)],b=dirs[Math.min(i,dirs.length-1)];
+      const [dx,dy]=norm(a[0]+b[0],a[1]+b[1]);
+      const r=i===0||i===pts.length-1 ? width/2 : (pts[i-1][2]+2*width+pts[i+1][2])/8;
+      sides[0].push([(x-dy*r)*MM,(y+dx*r)*MM]);
+      sides[1].push([(x+dy*r)*MM,(y-dx*r)*MM]);
+    }
+    ctx.fillStyle='#fff';ctx.fillRect(0,0,w,h);ctx.fillStyle='#0f0f0f';
+    // Overlap one segment to avoid antialiased seams between short fills.
+    for(let start=0;start<pts.length-1;start+=256){
+      const end=Math.min(start+257,pts.length-1);
+      ctx.beginPath();ctx.moveTo(...sides[0][start]);
+      for(let i=start+1;i<=end;i++)ctx.lineTo(...sides[0][i]);
+      for(let i=end;i>=start;i--)ctx.lineTo(...sides[1][i]);
+      ctx.closePath();ctx.fill();
+    }
+    for(const pt of [pts[0],pts[pts.length-1]]){
+      ctx.beginPath();ctx.arc(pt[0]*MM,pt[1]*MM,pt[2]*MM/2,0,Math.PI*2);ctx.fill();
     }
   }
 
   // Expose pure geometry and tonal functions for local regression tests only.
-  if(typeof module !== 'undefined' && module.exports){module.exports={cropRect,contrastTable,blur,toneField};return;}
+  if(typeof module !== 'undefined' && module.exports){module.exports={cropRect,contrastTable,blur,toneField,arcChain};return;}
 
   let previewTimer;
   function showError(message=''){ui.error.textContent=message;ui.error.hidden=!message;}
   function updateName(){
     const name=ui['pet-name'].value.trim()||'Your pet', canvas=ui['name-preview'];
     canvas.setAttribute('aria-label',name);
-    const ctx=canvas.getContext('2d'), scale=20, centerX=54*scale/2;
-    // Match stipple.py's physical type size, maximum bounds and V8 name center.
-    const centerY=(15-8.3)*scale;
+    const ctx=canvas.getContext('2d'), scale=20, centerX=canvas.width/2;
+    const centerY=8.65*scale;
     let size=7*scale/.72;
     ctx.textAlign='left';ctx.textBaseline='alphabetic';
-    ctx.font='700 '+size+'px Kimpo, sans-serif';
-    let m=ctx.measureText(name);
-    size*=Math.min(1,44*scale/Math.max(1,m.actualBoundingBoxLeft+m.actualBoundingBoxRight),8.5*scale/Math.max(1,m.actualBoundingBoxAscent+m.actualBoundingBoxDescent));
-    ctx.font='700 '+size+'px Kimpo, sans-serif';m=ctx.measureText(name);
-    ctx.clearRect(0,0,canvas.width,canvas.height);ctx.fillStyle='#141414';
-    ctx.fillText(name,centerX+(m.actualBoundingBoxLeft-m.actualBoundingBoxRight)/2,centerY+(m.actualBoundingBoxAscent-m.actualBoundingBoxDescent)/2);
+    const gap=.75*scale, glyphs=[];
+    let width,ascent,descent;
+    for(let attempt=0;attempt<8;attempt++){
+      ctx.font='700 '+size+'px Kimpo, sans-serif';
+      glyphs.length=0;
+      let x=0,ink=0;
+      ascent=descent=-Infinity;
+      for(const ch of name){
+        if(ch===' '){x+=1.35*scale;continue;}
+        const m=ctx.measureText(ch),w=m.actualBoundingBoxLeft+m.actualBoundingBoxRight;
+        glyphs.push([ch,x+m.actualBoundingBoxLeft]);
+        ascent=Math.max(ascent,m.actualBoundingBoxAscent);
+        descent=Math.max(descent,m.actualBoundingBoxDescent);
+        ink+=w;x+=w+gap;
+      }
+      width=x-gap;
+      if(width<=44*scale&&ascent+descent<=8.5*scale)break;
+      size*=Math.max(.01,Math.min(.99,(44*scale-width+ink)/Math.max(1,ink),8.5*scale/(ascent+descent)));
+    }
+    ctx.clearRect(0,0,canvas.width,canvas.height);ctx.fillStyle='#0f0f0f';
+    for(const [ch,x] of glyphs)ctx.fillText(ch,centerX-width/2+x,centerY+(ascent-descent)/2);
+    return size>=5*scale && width<=44*scale && ascent+descent<=8.5*scale;
   }
   updateName();
   document.fonts.load('700 194px Kimpo').then(updateName).catch(updateName);
@@ -158,8 +233,9 @@
     if(!state.image)return;
     const pixels=drawPhoto(ui.crop);ui['zoom-value'].textContent=Math.round(state.zoom*100)+'%';ui['contrast-value'].textContent=Math.round(state.contrast*100)+'%';
     const r=cropRect(state.image.width,state.image.height,state.zoom,state.x,state.y),short=Math.floor(Math.min(r.width,r.height));
-    ui.quality.textContent=short<920?'Low crop resolution: '+Math.round(r.width)+' × '+Math.round(r.height)+' px. A clearer photo is recommended.': 'Crop source: '+Math.round(r.width)+' × '+Math.round(r.height)+' px';
-    clearTimeout(previewTimer);previewTimer=setTimeout(()=>renderArcs(ui.preview,pixels),60);
+    ui.quality.textContent=short<1360?'Low crop resolution: '+Math.round(r.width)+' × '+Math.round(r.height)+' px. A clearer photo is recommended.': 'Crop source: '+Math.round(r.width)+' × '+Math.round(r.height)+' px';
+    clearTimeout(previewTimer);state.invalid=null;
+    previewTimer=setTimeout(()=>renderArcs(ui.preview,pixels),60);
   }
   function reset(){
     state.zoom=state.contrast=1;state.x=state.y=.5;ui.zoom.value=ui.contrast.value='100';render();
@@ -230,11 +306,17 @@
   });
   ui.download.addEventListener('click',()=>{
     if(!state.image)return;showError();
+    if(state.invalid===null){
+      clearTimeout(previewTimer);
+      renderArcs(ui.preview,drawPhoto(ui.crop));
+    }
+    if(state.invalid){showError('Choose a photo with more tonal detail.');return;}
     const input=ui['pet-name'].value.trim();
     if(!input){showError('Enter your pet’s name before downloading.');ui['pet-name'].focus();return;}
+    if(!updateName()){showError('Name too long for clear lettering. Use a shorter name.');return;}
     // Keep the filename compatible with the existing production workflow.
     if(!/^[A-Za-z0-9][A-Za-z0-9 .'-]{0,31}$/.test(input)||/[. ]$/.test(input)){showError('Use up to 32 characters: English letters, numbers, spaces, periods, apostrophes or hyphens.');ui['pet-name'].focus();return;}
-    const canvas=document.createElement('canvas');canvas.width=W*EXPORT_SCALE;canvas.height=H*EXPORT_SCALE;
+    const canvas=document.createElement('canvas');canvas.width=EXPORT_SIZE;canvas.height=EXPORT_SIZE;
     drawPhoto(canvas,true);
     canvas.toBlob(blob=>{
       if(!blob||blob.type!=='image/png'){showError('Could not export the PNG photo. Please try again.');return;}
